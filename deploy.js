@@ -2,8 +2,10 @@ const { token, CLIENT_ID, GUILD_ID } = require('./config.json')
 const { REST, Routes } = require('discord.js')
 const { readdirSync, writeFile } = require('fs')
 const path = require('path')
+const { initializeStorage } = require('./storage')
 
 const commands = []
+initializeStorage()
 // const commandFiles = readdirSync('./cmds').filter(file => file.endsWith('.js'))
 const commandFiles = ['game.js']
 for (const file of commandFiles) {

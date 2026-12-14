@@ -3,13 +3,15 @@
     "version": "1.0.0",
     "description": "",
     "main": "bot.js",
+    "engines": {
+        "node": ">=18.17.0"
+    },
     "dependencies": {
-        "@discordjs/builders": "^0.8.2",
-        "discord.js": "^14.18.0",
+        "discord.js": "^14.28.1",
         "uuid": "^8.3.2"
     },
     "scripts": {
-        "test": "echo \"Error: no test specified\" && exit 1"
+        "test": "node --test"
     },
     "repository": {
         "type": "git",
