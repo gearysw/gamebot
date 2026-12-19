@@ -1,9 +1,7 @@
 const { SlashCommandBuilder, EmbedBuilder, MessageFlags } = require('discord.js');
-const fs = require('fs')
 const { v4: uuidv4 } = require('uuid')
 const { expiration } = require('../config.json')
-
-const games = JSON.parse(fs.readFileSync('./games.json', 'utf-8')).games
+const { getDb } = require('../storage')
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -43,25 +41,22 @@ module.exports = {
                             { name: 'Add game to list of games', value: 'add' },
                             { name: 'Remove game from list of games', value: 'remove' },
                             { name: 'Show list of games', value: 'show' },
-                        )
-                )
+                        ))
                 .addStringOption(option =>
                     option.setName('game')
                         .setDescription('Game to add to or remove from the list')
                 )
         ),
     async execute(interaction) {
-        if (!fs.existsSync('./games/reserves.json')) fs.writeFileSync('./games/reserves.json', JSON.stringify({}))
         switch (interaction.options.getSubcommand()) {
-            case 'roster':
+            case 'roster': {
                 const rosterCommand = interaction.options.getString('command')
                 const rosterGame = interaction.options.getString('game')
                 const minutes = interaction.options.getNumber('minutes') || 75
                 const userId = interaction.user.id
                 const userName = (!interaction.member.nickname) ? interaction.user.username : interaction.member.nickname
 
-                if (!games.includes(rosterGame)) return interaction.reply({ content: "This game doesn't exist in the list. Add the game first.", flags: MessageFlags.Ephemeral })
-                // interaction.reply(`${rosterCommand} ${game} ${minutes}`)
+                if (!gameExists(rosterGame)) return interaction.reply({ content: "This game doesn't exist in the list. Add the game first.", flags: MessageFlags.Ephemeral })
                 if (rosterCommand === 'show') {
                     const reply = await showCurrentRoster(rosterGame)
                     interaction.reply({ embeds: [reply] })
@@ -79,17 +74,17 @@ module.exports = {
                 if (rosterCommand === 'reserve') {
                     let reply
                     if (minutes) reply = await gameReserve(rosterGame, userId, userName, interaction.channelId, minutes * 60_000)
-                    // if (minutes) reply = await gameReserve(rosterGame, userId, userName, interaction.channelId, minutes * 1000) //? for debug only
                     else reply = await gameReserve(rosterGame, userId, userName, interaction.channelId)
                     interaction.reply(reply)
                 }
                 break
+            }
 
-            case 'list':
+            case 'list': {
                 const listCommand = interaction.options.getString('command')
                 const listGame = interaction.options.getString('game')
 
-                if (listCommand === 'show') return interaction.reply(games.sort().join(', '));
+                if (listCommand === 'show') return interaction.reply(listGames().join(', '));
                 if (listCommand === 'add') {
                     if (!listGame) return await interaction.reply({ content: 'Please include a game to add to the list.', flags: MessageFlags.Ephemeral })
                     const reply = await addGame(listGame)
@@ -101,6 +96,7 @@ module.exports = {
                     interaction.reply(reply)
                 }
                 break
+            }
 
             default:
                 return await interaction.reply({
@@ -111,7 +107,7 @@ module.exports = {
     },
     async autocomplete(interaction) {
         const focusVal = interaction.options.getFocused()
-        const filtered = games.filter(item => item.includes(focusVal))
+        const filtered = listGames().filter(item => item.includes(focusVal))
         const searchResults = filtered.slice(0, 25)
         await interaction.respond(
             searchResults.map(choice => ({ name: choice, value: choice }))
@@ -124,36 +120,36 @@ module.exports = {
     }
 }
 
+function listGames() {
+    return getDb().prepare('SELECT name FROM games ORDER BY name').all().map(row => row.name)
+}
+
+function gameExists(game) {
+    return !!getDb().prepare('SELECT 1 FROM games WHERE name = ?').get(game)
+}
+
 /**
  * @param {string} game name of game
  * @returns embed object of roster
  */
 async function showCurrentRoster(game) {
-    if (!fs.existsSync(`./games/${game}.json`)) fs.writeFileSync(`./games/${game}.json`, JSON.stringify({}))
+    const db = getDb()
+    const gamers = db.prepare('SELECT name, expire FROM roster WHERE game = ? ORDER BY expire').all(game)
+    const reservedPlayers = db.prepare('SELECT name, time FROM reserves WHERE game = ? ORDER BY time').all(game)
 
-    const roster = JSON.parse(fs.readFileSync(`./games/${game}.json`, 'utf-8'))
-    const gamers = []
-    const reserves = []
-
-    for (const p in roster) {
-        gamers.push(`${roster[p].name} - expires in ${Math.ceil(Math.trunc((roster[p].expire - Date.now()) / 60_000))} minute(s)`)
-    }
-
-    const reservedPlayers = JSON.parse(fs.readFileSync('./games/reserves.json', 'utf-8'))
-    for (const p in reservedPlayers) {
-        const reservedGame = reservedPlayers[p].game
-        if (reservedGame !== game) continue
-
-        const minutesLeft = Math.ceil((reservedPlayers[p].time - Date.now()) / 60_000)
-        reserves.push(`${reservedPlayers[p].name} in ${minutesLeft} minute(s)`)
-    }
+    const rosterLines = gamers.map(player =>
+        `${player.name} - expires in ${Math.ceil(Math.trunc((player.expire - Date.now()) / 60_000))} minute(s)`
+    )
+    const reserveLines = reservedPlayers.map(player =>
+        `${player.name} in ${Math.ceil((player.time - Date.now()) / 60_000)} minute(s)`
+    )
 
     const embed = new EmbedBuilder()
-        .setTitle(`${game} roster - ${gamers.length}`)
+        .setTitle(`${game} roster - ${rosterLines.length}`)
         .setColor(0xFF5555)
-        .setDescription(gamers.join('\n') || 'none')
+        .setDescription(rosterLines.join('\n') || 'none')
         .addFields(
-            { name: 'reserves', value: reserves.join('\n') || 'none' }
+            { name: 'reserves', value: reserveLines.join('\n') || 'none' }
         )
 
     return embed
@@ -163,33 +159,32 @@ async function showCurrentRoster(game) {
  * @param {string} game name of game
  * @param {string} playerName server nickname or username of player
  * @param {string} playerId Discord ID of player
- * @param {number} expirationLength length in minutes to stay checked in
+ * @param {number} expirationLength length in milliseconds to stay checked in
  * @returns reply object
  */
 async function gameIn(game, playerName, playerId, expirationLength = expiration) {
-    const reserves = JSON.parse(fs.readFileSync('./games/reserves.json', 'utf-8'))
-
-    for (r in reserves) {
-        if (reserves[r].id === playerId) delete reserves[r]
-    }
-    fs.writeFileSync('./games/reserves.json', JSON.stringify(reserves, null, '\t'))
-    if (!fs.existsSync(`./games/${game}.json`)) fs.writeFileSync(`./games/${game}.json`, JSON.stringify({}))
-
-    const gamers = JSON.parse(fs.readFileSync(`./games/${game}.json`, 'utf-8'))
-
-    if (Object.keys(gamers).indexOf(playerId) > -1) {
-        gamers[playerId]['expire'] = Date.now() + (parseInt(expirationLength))
-        fs.writeFileSync(`./games/${game}.json`, JSON.stringify(gamers, null, '\t'))
+    const db = getDb()
+    db.exec('BEGIN')
+    try {
+        db.prepare('DELETE FROM reserves WHERE player_id = ?').run(playerId)
+        const existing = db.prepare('SELECT 1 FROM roster WHERE game = ? AND player_id = ?').get(game, playerId)
+        const expire = Date.now() + parseInt(expirationLength)
+        if (existing) {
+            db.prepare('UPDATE roster SET expire = ? WHERE game = ? AND player_id = ?').run(expire, game, playerId)
+        } else {
+            db.prepare('INSERT INTO roster (game, player_id, name, expire) VALUES (?, ?, ?, ?)')
+                .run(game, playerId, playerName, expire)
+        }
+        db.exec('COMMIT')
         const embed = await showCurrentRoster(game)
-        return { content: `You've updated your check in.`, embeds: [embed] }
+        return {
+            content: existing ? `You've updated your check in.` : `You're now on the ${game} roster.`,
+            embeds: [embed]
+        }
+    } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
     }
-    gamers[playerId] = {
-        name: playerName,
-        expire: Date.now() + expirationLength
-    }
-    fs.writeFileSync(`./games/${game}.json`, JSON.stringify(gamers, null, '\t'))
-    const embed = await showCurrentRoster(game)
-    return { content: `You're now on the ${game} roster.`, embeds: [embed] }
 }
 
 /**
@@ -198,20 +193,15 @@ async function gameIn(game, playerName, playerId, expirationLength = expiration)
  * @returns reply object
  */
 async function gameOut(game, playerId) {
-    if (!fs.existsSync(`./games/${game}.json`)) fs.writeFileSync(`./games/${game}.json`, JSON.stringify({}))
-
-    const gamers = JSON.parse(fs.readFileSync(`./games/${game}.json`, 'utf-8'))
-    if (Object.keys(gamers).indexOf(playerId) === -1) return { content: `You're not even on the roster. Why would you abandon something you haven't started?` }
-    delete gamers[playerId]
-
-    fs.writeFileSync(`./games/${game}.json`, JSON.stringify(gamers, null, '\t'))
+    const result = getDb().prepare('DELETE FROM roster WHERE game = ? AND player_id = ?').run(game, playerId)
+    if (result.changes === 0) return { content: `You're not even on the roster. Why would you abandon something you haven't started?` }
 
     const embed = await showCurrentRoster(game)
     return { content: `You've abandoned your friends.`, embeds: [embed] }
 }
 
 /**
- * 
+ *
  * @param {string} game name of game
  * @param {string} playerId Discord ID of player
  * @param {string} playerName Server nickname or username of user
@@ -220,62 +210,41 @@ async function gameOut(game, playerId) {
  * @returns reply object
  */
 async function gameReserve(game, playerId, playerName, channel, time = 1_800_000) {
-    if (!fs.existsSync('./games/reserves.json')) fs.writeFileSync('./games/reserves.json', JSON.stringify({}))
     if (time === undefined) return { content: 'When do you want to check in?' }
 
-    const reserves = JSON.parse(fs.readFileSync('./games/reserves.json', 'utf-8'))
-
-    let selectObj = ''
-    if (Object.keys(reserves).length > 0) {
-        for (res in reserves) {
-            if (reserves[res].id === playerId) {
-                selectObj = res;
-            } else selectObj = uuidv4()
-        }
-    } else selectObj = uuidv4()
-
-    reserves[selectObj] = {
-        id: playerId,
-        time: Date.now() + time,
-        name: playerName,
-        channel: channel,
-        game: game
+    const db = getDb()
+    const reservesAt = Date.now() + time
+    const existing = db.prepare('SELECT id FROM reserves WHERE player_id = ?').get(playerId)
+    if (existing) {
+        db.prepare('UPDATE reserves SET time = ?, name = ?, channel = ?, game = ? WHERE id = ?')
+            .run(reservesAt, playerName, channel, game, existing.id)
+    } else {
+        db.prepare('INSERT INTO reserves (id, player_id, name, channel, game, time) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(uuidv4(), playerId, playerName, channel, game, reservesAt)
     }
-
-    fs.writeFileSync('./games/reserves.json', JSON.stringify(reserves, null, '\t'))
 
     return { content: `You've reserved your spot on ${game} in ${Math.ceil(time / 60_000)} minute(s).` }
 }
 
 /**
- * 
+ *
  * @param {string} game name of game
  * @returns reply object
  */
 async function addGame(game) {
-    if (games.includes(game)) return { content: `${game} is already on the list.`, flags: MessageFlags.Ephemeral }
-    games.push(game)
-    const json = {
-        "games": games
-    }
-
-    fs.writeFileSync('./games.json', JSON.stringify(json, null, '\t'));
+    if (gameExists(game)) return { content: `${game} is already on the list.`, flags: MessageFlags.Ephemeral }
+    getDb().prepare('INSERT INTO games (name) VALUES (?)').run(game)
     return { content: `${game} added to the list` }
 }
 
 /**
- * 
+ *
  * @param {string} game name of game
  * @returns reply object
  */
 async function removeGame(game) {
-    if (!games.includes(game)) return { content: `${game} is not even on the list.`, flags: MessageFlags.Ephemeral }
+    if (!gameExists(game)) return { content: `${game} is not even on the list.`, flags: MessageFlags.Ephemeral }
 
-    const index = games.indexOf(game)
-    games.splice(index, 1)
-
-    const json = { "games": games }
-
-    fs.writeFileSync('./games.json', JSON.stringify(json, null, '\t'))
+    getDb().prepare('DELETE FROM games WHERE name = ?').run(game)
     return { content: `${game} removed from the list` }
 }

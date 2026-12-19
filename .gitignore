@@ -4,6 +4,10 @@ gamers.json
 games/
 run_server.sh
 games.json
+gamebot.db
+gamebot.db-journal
+gamebot.db-wal
+gamebot.db-shm
 ecosystem.config.js
 .vscode
 commands.json
